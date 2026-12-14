@@ -15,7 +15,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from fractions import Fraction
-from typing import Callable
+from typing import Callable, Iterator
 
 import numpy as np
 from scipy.signal import resample_poly, spectrogram
@@ -26,6 +26,11 @@ if __package__ in (None, ''):
     for p in (_root, _pkg):
         if p not in sys.path:
             sys.path.insert(0, p)
+
+if __package__:
+    from . import station_stream as transport
+else:
+    import station_stream as transport
 
 try:
     import uhd  # type: ignore
@@ -51,7 +56,7 @@ STFT_HOP = 512
 # N310 @ 122.88 MHz 主时钟：decim → 硬件采样率（输出仍重采样至 60 MHz 供模型使用）
 HW_RATE_PRESETS: tuple[tuple[str, int], ...] = (
     ('61.44', 2),   # 默认，对齐 MATLAB；约 2 Gbps，需万兆网
-    ('30.72', 4),   # 约 1 Gbps，适合千兆网
+    ('30.72', 4),   # 净载荷约 0.98 Gbps，需预留传输开销
     ('15.36', 8),
     ('7.68', 16),
 )
@@ -99,6 +104,10 @@ class N310Config:
             int(round(self.master_clock_rate)),
         )
         return frac.numerator, frac.denominator
+
+    @property
+    def guard_samples(self) -> int:
+        return max(0, int(self.overflow_guard_hw_samples)) if self.drop_overflow_chunks else 0
 
     def transport_tuning(self) -> str:
         """拼接万兆/USB 网口传输调优参数（供默认 device_args 使用）。"""
@@ -161,12 +170,7 @@ def resample_hw_to_60mhz(iq_hw: np.ndarray, num_60: int | None = None) -> np.nda
 def save_dat_matlab(iq_60: np.ndarray, path: str) -> None:
     """保存为 MATLAB fwrite interleaved float32 小端 .dat。"""
     os.makedirs(os.path.dirname(os.path.abspath(path)) or '.', exist_ok=True)
-    i = np.real(iq_60).astype('<f4')
-    q = np.imag(iq_60).astype('<f4')
-    interleaved = np.empty(i.size * 2, dtype='<f4')
-    interleaved[0::2] = i
-    interleaved[1::2] = q
-    interleaved.tofile(path)
+    np.asarray(iq_60, dtype='<c8').tofile(path)
 
 
 def load_dat_matlab(path: str) -> np.ndarray:
@@ -235,33 +239,43 @@ class ResampleSegmenter:
         self.resample_q = resample_q
         self.seg_out = int(output_rate * segment_sec)
         self.hw_need = hw_samples_for_output(self.seg_out, resample_p, resample_q)
-        self._buf: list[complex] = []
+        if self.hw_need < 1:
+            raise ValueError('片段长度不足一个样点')
+        self._ring = None
         self.emitted = 0
         self.discarded_partial_hw = 0
 
+    def convert(self, raw: np.ndarray) -> np.ndarray:
+        return resample_hw_to_output(raw, self.resample_p, self.resample_q, self.seg_out)
+
+    def push_hw(self, chunk: np.ndarray) -> Iterator[np.ndarray]:
+        """同步分段，交出可长期持有的独立数组。实时流直接借用预分配槽。"""
+        if chunk is None:
+            return
+        if self._ring is None:
+            self._ring = transport.FrameRing(self.hw_need, queue_size=1)
+        data = np.asarray(chunk, dtype=np.complex64).reshape(-1)
+        for start in range(0, data.size, self.hw_need):
+            self._ring.push(data[start:start + self.hw_need])
+            with self._ring.acquire(wait=False, transfer=True) as item:
+                if item is None:
+                    continue
+                self.emitted += 1
+            yield item[1]
+
     def push(self, chunk: np.ndarray) -> list[np.ndarray]:
-        if chunk is None or len(chunk) == 0:
-            return []
-        self._buf.extend(np.asarray(chunk, dtype=np.complex64).reshape(-1).tolist())
-        out = []
-        while len(self._buf) >= self.hw_need:
-            hw = np.array(self._buf[:self.hw_need], dtype=np.complex64)
-            del self._buf[:self.hw_need]
-            seg = resample_hw_to_output(hw, self.resample_p, self.resample_q, self.seg_out)
-            out.append(seg)
-            self.emitted += 1
-        return out
+        return [self.convert(frame) for frame in self.push_hw(chunk)]
 
     def clear(self) -> int:
-        """时间断裂时调用：丢弃未凑满的半段，保证下一段从新连续流开始。"""
-        n = len(self._buf)
-        self._buf.clear()
+        n = self._ring.reset_partial() if self._ring is not None else 0
         self.discarded_partial_hw += n
         return n
 
+    reset_partial = clear
+
     @property
     def pending_hw(self) -> int:
-        return len(self._buf)
+        return self._ring.pending_samples if self._ring is not None else 0
 
 
 @dataclass
@@ -295,125 +309,101 @@ class N310Recorder:
         *,
         on_progress: Callable[[float], None] | None = None,
         segment_sec: float | None = None,
+        strict: bool = False,
     ) -> RecordResult:
-        """按连续 50ms（可配）段采集：只保留段内时间连续的完整片段再拼接存盘。"""
+        """默认保留连续的完整段。strict=True 时任一接收断点使整次录制失败。"""
         p, q = self.cfg.resample_ratio()
         out_rate = self.cfg.output_sample_rate
         seg_sec = float(segment_sec if segment_sec is not None else self.cfg.segment_sec)
-        n_need = max(1, int(round(duration_sec / seg_sec)))
+        if duration_sec <= 0 or seg_sec <= 0:
+            raise ValueError('录制时长和片段时长须大于零')
+        n_need = max(1, round(duration_sec / seg_sec))
+        segmenter = ResampleSegmenter(seg_sec, output_rate=out_rate, resample_p=p, resample_q=q)
+        size = segmenter.hw_need
+        save_path = os.fspath(save_path)
+        if os.path.exists(save_path) or os.path.exists(save_path + '.json'):
+            raise FileExistsError(f'请为本次采集选择新文件名 {save_path}')
+        session = transport.Session(save_path + '.json', 'record', self.cfg,
+                                    self.cfg.hw_sample_rate, out_rate)
+        session.data.update(resample_up=p, resample_down=q, warmup_packets=self.cfg.warmup_frames,
+                            capture_file=os.path.basename(save_path), segment_sec=seg_sec,
+                            raw_segment_samples=size, segment_samples=segmenter.seg_out, strict=strict)
+        rx = transport.RxContinuity()
+        overflow_at_seg = []
+        segment_ticks = []
+        pos = discarded = 0
 
-        usrp, streamer, ch, buff, md, actual_hw_rate = _open_rx_stream(self.cfg)
+        def reset_partial():
+            nonlocal pos, discarded
+            partial = pos % size
+            discarded += partial
+            pos -= partial
+            if rx.hardware_overflows > len(overflow_at_seg):
+                overflow_at_seg.append(pos // size)
+            if time.monotonic() - last_progress > max(10, 3 * seg_sec):
+                raise RuntimeError('长时间未收到完整连续片段，请检查链路和硬件时间戳')
 
-        for _ in range(self.cfg.warmup_frames):
-            streamer.recv(buff, md)
-
-        cmd = uhd.types.StreamCMD(uhd.types.StreamMode.start_cont)
-        cmd.stream_now = True
-        streamer.issue_stream_cmd(cmd)
-
-        segmenter = ResampleSegmenter(
-            seg_sec, output_rate=out_rate, resample_p=p, resample_q=q,
-        )
-        segs: list[np.ndarray] = []
-        overflow_count = 0
-        dropped_hw = 0
-        overflow_at_seg: list[int] = []
-        guard_left = 0
-        drop_ovf = bool(self.cfg.drop_overflow_chunks)
-        guard_n = max(0, int(self.cfg.overflow_guard_hw_samples))
-        t0 = time.perf_counter()
         try:
-            while len(segs) < n_need:
-                n = int(streamer.recv(buff, md))
-                ec = md.error_code
-                if ec == uhd.types.RXMetadataErrorCode.overflow:
-                    overflow_count += 1
-                    overflow_at_seg.append(len(segs))
-                    # 关键点：未凑满的半段作废，避免段内出现时间断裂
-                    dropped_hw += segmenter.clear()
-                    if drop_ovf:
-                        dropped_hw += max(0, n)
-                        guard_left = max(guard_left, guard_n)
-                    continue
-                if ec != uhd.types.RXMetadataErrorCode.none:
-                    print(f'[N310] 接收错误: {md.strerror()}', file=sys.stderr)
-                    continue
-                if n <= 0:
-                    continue
-                if guard_left > 0:
-                    skip = min(n, guard_left)
-                    dropped_hw += skip
-                    guard_left -= skip
-                    if skip >= n:
-                        continue
-                    chunk = buff[skip:n]
-                else:
-                    chunk = buff[:n]
-                for seg in segmenter.push(chunk):
-                    segs.append(seg)
-                    if on_progress:
-                        on_progress(min(1.0, len(segs) / n_need))
-                    if len(segs) >= n_need:
+            # 固定时长录制先收满原始段，停流后再逐段重采样，避免阻塞 recv。
+            raw = np.empty(n_need * size, dtype=np.complex64)
+            opened = _open_rx_stream(self.cfg)
+            rate = session.readback(opened)
+            last_progress = time.monotonic()
+            with transport.receiving(uhd, opened[1]):
+                for chunk in transport.rx_chunks(
+                    uhd, opened, rate, rx, reset_partial, warmup=self.cfg.warmup_frames,
+                    guard_samples=self.cfg.guard_samples, strict=strict,
+                ):
+                    take = min(chunk.size, raw.size - pos)
+                    raw[pos:pos + take] = chunk[:take]
+                    pos += take
+                    while len(segment_ticks) < pos // size:
+                        # 末包可以跨段，按本包末尾的硬件 tick 反推完整段的起点。
+                        remaining = pos - len(segment_ticks) * size + chunk.size - take
+                        segment_ticks.append(rx.expected_tick - remaining)
+                        last_progress = time.monotonic()
+                        if on_progress:
+                            on_progress(len(segment_ticks) / n_need)
+                    if pos == raw.size:
                         break
-        finally:
-            streamer.issue_stream_cmd(uhd.types.StreamCMD(uhd.types.StreamMode.stop_cont))
-
-        wall_sec = time.perf_counter() - t0
-        # 尾部未满一段的半截不写入（不能保证与下一次采集连续）
-        dropped_hw += segmenter.clear()
-        if not segs:
-            raise RuntimeError('未收到任何完整连续片段（overflow 过多或链路异常）')
-        iq_out = np.concatenate(segs)
-        save_dat_matlab(iq_out, save_path)
-        meta_path = ''
-        if overflow_count or dropped_hw:
-            meta_path = os.path.splitext(save_path)[0] + '.overflow.json'
-            meta = {
-                'policy': 'contiguous_segments_only',
-                'segment_sec': seg_sec,
-                'complete_segments': len(segs),
-                'overflow_count': overflow_count,
-                'dropped_hw_samples': dropped_hw,
-                'discarded_partial_hw_samples': segmenter.discarded_partial_hw,
-                'overflow_guard_hw_samples': guard_n,
-                'overflow_at_completed_segment': overflow_at_seg,
-                'note': (
-                    f'每段 {seg_sec * 1e3:.0f}ms 内部时间连续；overflow 时丢弃未凑满半段。'
-                    '文件为完整连续段的拼接；段与段之间可能有墙钟缺口，'
-                    '但按固定段长从文件头切片时，每一刀都落在连续段内。'
-                ),
-            }
-            with open(meta_path, 'w', encoding='utf-8') as f:
-                json.dump(meta, f, ensure_ascii=False, indent=2)
-        qual = signal_quality(iq_out)
-        hw_mhz = self.cfg.hw_sample_rate / 1e6
-        out_mhz = out_rate / 1e6
-        print(
-            f'[N310] {hw_mhz:.2f}→{out_mhz:.0f} MS/s  '
-            f'{len(segs)}×{seg_sec * 1e3:.0f}ms 连续段 / 墙钟 {wall_sec:.1f}s → {save_path}  '
-            f'|IQ|max={qual["max"]:.4f}',
-        )
-        if overflow_count:
-            print(
-                f'[N310][警告] overflow×{overflow_count}，已丢弃半段/污染块 '
-                f'{dropped_hw} 硬件样点；已保证每段内部连续'
-                + (f'；标记: {meta_path}' if meta_path else ''),
-                file=sys.stderr,
+            del opened
+            iq = np.empty((n_need, segmenter.seg_out), dtype=np.complex64)
+            for dest, frame in zip(iq, raw.reshape(n_need, size)):
+                dest[:] = segmenter.convert(frame)
+            del raw, frame
+            iq = iq.reshape(-1)
+            quality = signal_quality(iq)
+            dropped = discarded + rx.discarded_packet_samples + rx.guard_samples
+            stats = dict(discarded_partial_samples=discarded, **rx.stats())
+            meta_path = ''
+            if rx.has_discontinuity(stats):
+                meta_path = os.path.splitext(save_path)[0] + '.overflow.json'
+                meta = dict(policy='contiguous_segments_only', segment_sec=seg_sec,
+                            complete_segments=n_need, overflow_count=rx.hardware_overflows,
+                            dropped_hw_samples=dropped, discarded_partial_hw_samples=discarded,
+                            overflow_guard_hw_samples=self.cfg.guard_samples,
+                            overflow_at_completed_segment=overflow_at_seg,
+                            segment_ticks=segment_ticks, stats=stats)
+                with open(meta_path, 'w', encoding='utf-8') as f:
+                    json.dump(meta, f, ensure_ascii=False, indent=2)
+            save_dat_matlab(iq, save_path)
+            session.write('complete', raw_samples=pos, dat_samples=iq.size, stats=stats,
+                          first_rx_sample_tick=segment_ticks[0], segment_ticks=segment_ticks,
+                          last_rx_sample_tick=segment_ticks[-1] + size - 1)
+            return RecordResult(
+                save_path, iq, iq.size / out_rate, quality,
+                overflow_count=rx.hardware_overflows, actual_hw_rate=rate,
+                dropped_hw_samples=dropped, overflow_meta_path=meta_path,
+                overflow_at_segment=overflow_at_seg, complete_segments=n_need, segment_sec=seg_sec,
             )
-        return RecordResult(
-            save_path, iq_out, len(iq_out) / out_rate, qual,
-            overflow_count=overflow_count,
-            actual_hw_rate=actual_hw_rate,
-            dropped_hw_samples=dropped_hw,
-            overflow_meta_path=meta_path,
-            overflow_at_segment=overflow_at_seg,
-            complete_segments=len(segs),
-            segment_sec=seg_sec,
-        )
+        except Exception as exc:
+            session.write('failed', error=str(exc), raw_samples=pos,
+                          stats=dict(discarded_partial_samples=discarded, **rx.stats()))
+            raise
 
 
 class N310LiveStream:
-    """连续采集 + 按片段回调（实时推理 / 实时预览）。"""
+    """RX writes raw slots. A separate worker resamples and invokes the callback."""
 
     def __init__(
         self,
@@ -422,6 +412,7 @@ class N310LiveStream:
         segment_sec: float = 0.05,
         on_segment_60: Callable[[np.ndarray, int], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
+        metadata_path=None,
     ):
         if not HAS_UHD:
             raise RuntimeError('未安装 PyUHD')
@@ -429,130 +420,90 @@ class N310LiveStream:
         self.segment_sec = segment_sec
         self.on_segment_60 = on_segment_60
         self.on_error = on_error
+        self._metadata_path = metadata_path
+        self.metadata_path = metadata_path or transport.session_path('live')
         self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._seg_idx = 0
+        self._thread = None
+        self._worker = None
+        self.error = None
+        p, q = self.cfg.resample_ratio()
+        self._segmenter = ResampleSegmenter(
+            segment_sec, output_rate=self.cfg.output_sample_rate, resample_p=p, resample_q=q,
+        )
+        self._ring = transport.FrameRing(self._segmenter.hw_need)
+
+    def stats(self):
+        return self._ring.stats()
+
+    @property
+    def dropped_segments(self):
+        return self.stats()['dropped_frames']
+
+    def _consume(self, index, frame):
+        if self.on_segment_60:
+            self.on_segment_60(self._segmenter.convert(frame), index)
+
+    def _failed(self, error):
+        if self.error is None:
+            # The traceback may otherwise keep the stopped device and its buffers alive.
+            self.error = error.with_traceback(None)
+        self._stop.set()
 
     def _run(self):
+        session = opened = None
+        worker = threading.Thread(target=self._ring.consume, args=(self._consume, self._failed),
+                                  kwargs={"fail_fast": True}, name="N310-resample-infer", daemon=True)
+        self._worker = worker
         try:
-            usrp, streamer, ch, buff, md, _actual_hw_rate = _open_rx_stream(self.cfg)
-            for _ in range(self.cfg.warmup_frames):
-                streamer.recv(buff, md)
-
-            p, q = self.cfg.resample_ratio()
-            segmenter = ResampleSegmenter(
-                self.segment_sec,
-                output_rate=self.cfg.output_sample_rate,
-                resample_p=p,
-                resample_q=q,
-            )
-            cmd = uhd.types.StreamCMD(uhd.types.StreamMode.start_cont)
-            cmd.stream_now = True
-            streamer.issue_stream_cmd(cmd)
-
-            drop_ovf = bool(self.cfg.drop_overflow_chunks)
-            guard_n = max(0, int(self.cfg.overflow_guard_hw_samples))
-            guard_left = 0
-            overflow_count = 0
-
-            while not self._stop.is_set():
-                n = int(streamer.recv(buff, md))
-                ec = md.error_code
-                if ec == uhd.types.RXMetadataErrorCode.overflow:
-                    overflow_count += 1
-                    # 丢弃未满的 50ms 半段，已发出的完整段不受影响（段内已连续）
-                    flushed = segmenter.clear()
-                    if drop_ovf:
-                        guard_left = max(guard_left, guard_n)
-                    if overflow_count == 1 or overflow_count % 20 == 0:
-                        print(
-                            f'[N310] live overflow×{overflow_count}，'
-                            f'丢弃未满段 {flushed} hw 样点（保证下一段内部连续）',
-                            file=sys.stderr,
-                        )
-                    continue
-                if ec != uhd.types.RXMetadataErrorCode.none:
-                    print(f'[N310] {md.strerror()}', file=sys.stderr)
-                    continue
-                if n <= 0:
-                    continue
-                if guard_left > 0:
-                    skip = min(n, guard_left)
-                    guard_left -= skip
-                    if skip >= n:
-                        continue
-                    chunk = buff[skip:n].copy()
-                else:
-                    chunk = buff[:n].copy()
-                for seg in segmenter.push(chunk):
-                    if self.on_segment_60:
-                        self.on_segment_60(seg, self._seg_idx)
-                    self._seg_idx += 1
-
-            streamer.issue_stream_cmd(uhd.types.StreamCMD(uhd.types.StreamMode.stop_cont))
+            session = transport.Session(self.metadata_path, 'live', self.cfg,
+                                        self.cfg.hw_sample_rate, self.cfg.output_sample_rate)
+            session.data.update(segment_samples=self._segmenter.seg_out,
+                                raw_segment_samples=self._segmenter.hw_need,
+                                warmup_packets=self.cfg.warmup_frames,
+                                resample_up=self._segmenter.resample_p,
+                                resample_down=self._segmenter.resample_q)
+            opened = _open_rx_stream(self.cfg)
+            rate = session.readback(opened)
+            worker.start()
+            transport.receive_live(uhd, opened, rate, self._ring, self._stop,
+                                   self.cfg.warmup_frames, guard_samples=self.cfg.guard_samples)
         except Exception as exc:
+            self._failed(exc)
+        finally:
+            del opened
+            self._ring.close()
+            if worker.ident is not None:
+                worker.join()
+            if session:
+                try:
+                    session.write('failed' if self.error else 'complete', stats=self.stats(),
+                                  error=str(self.error) if self.error else None)
+                except Exception as exc:
+                    self._failed(exc)
+        if self.error:
             if self.on_error:
-                self.on_error(exc)
+                self.on_error(self.error)
             else:
-                raise
+                raise self.error
 
     def start(self):
+        if self._thread is not None:
+            if self._thread.is_alive():
+                raise RuntimeError("采集线程仍在运行")
+            self._ring = transport.FrameRing(self._segmenter.hw_need)
+            self.metadata_path = self._metadata_path or transport.session_path('live')
+            self.error = None
         self._stop.clear()
-        self._seg_idx = 0
-        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread = threading.Thread(target=self._run, name="N310-RX", daemon=True)
         self._thread.start()
 
     def stop(self):
         self._stop.set()
-        if self._thread:
-            self._thread.join(timeout=4.0)
-            self._thread = None
+        if self._thread and threading.current_thread() not in (self._thread, self._worker):
+            self._thread.join()
+        return self.stats()
 
 
 def _open_rx_stream(cfg: N310Config):
-    dev = cfg.resolve_device_args()
-    ch = int(cfg.rx_channel)
-    usrp = uhd.usrp.MultiUSRP(dev)
-    if cfg.rx_subdev_spec.strip():
-        try:
-            usrp.set_rx_subdev_spec(uhd.usrp.SubdevSpec(cfg.rx_subdev_spec))
-        except Exception:
-            pass
-    try:
-        usrp.set_master_clock_rate(cfg.master_clock_rate)
-    except Exception as exc:
-        print(f'[N310][警告] set_master_clock_rate 失败: {exc}', file=sys.stderr)
-    try:
-        actual_mcr = float(usrp.get_master_clock_rate())
-        if abs(actual_mcr - cfg.master_clock_rate) > 1.0:
-            print(
-                f'[N310][警告] 主时钟实际 {actual_mcr/1e6:.6f} MHz '
-                f'≠ 目标 {cfg.master_clock_rate/1e6:.6f} MHz',
-                file=sys.stderr,
-            )
-    except Exception:
-        pass
-    usrp.set_rx_rate(cfg.hw_sample_rate, ch)
-    actual_hw_rate = float(usrp.get_rx_rate(ch))
-    # 硬件采样率必须等于 主时钟/decim，否则 (P,Q) 重采样比失配 → 频率标度错误
-    if abs(actual_hw_rate - cfg.hw_sample_rate) > 1.0:
-        print(
-            f'[N310][警告] 实际硬件采样率 {actual_hw_rate/1e6:.6f} MS/s '
-            f'≠ 目标 {cfg.hw_sample_rate/1e6:.6f} MS/s，重采样比将失配，'
-            f'请检查 decim/主时钟设置',
-            file=sys.stderr,
-        )
-    usrp.set_rx_freq(uhd.libpyuhd.types.tune_request(cfg.centre_freq), ch)
-    usrp.set_rx_gain(cfg.gain, ch)
-    try:
-        usrp.set_rx_antenna(cfg.antenna, ch)
-    except Exception:
-        pass
-
-    args = uhd.usrp.StreamArgs('fc32', 'sc16')
-    args.channels = [ch]
-    streamer = usrp.get_rx_stream(args)
-    max_samps = streamer.get_max_num_samps()
-    buff = np.zeros(max_samps, dtype=np.complex64)
-    md = uhd.types.RXMetadata()
-    return usrp, streamer, ch, buff, md, actual_hw_rate
+    opened = transport.open_stream(uhd, cfg, cfg.hw_sample_rate)
+    return (*opened, float(opened[0].get_rx_rate(opened[2])))

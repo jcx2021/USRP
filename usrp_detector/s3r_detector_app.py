@@ -1,5 +1,5 @@
 """
-USRP 无人机 RF 开放集检测 — 桌面演示。
+USRP 无人机 RF 检测 — 桌面演示。
 
 用法:
   python usrp_detector/s3r_detector_app.py
@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import os
 import sys
-import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -25,16 +24,18 @@ if __package__ in (None, ''):
     if _pkg not in sys.path:
         sys.path.insert(0, _pkg)
 
-from s3r_inference_engine import S3RDetector, format_prediction, prepare_batch
+from usrp_detector.inference import OnnxClassifier, load_detector, prediction_line
+from usrp_detector.ui_tasks import run_task
+from usrp_detector.ui_font import LOG_FONT, configure_tk_cjk
 
 
 class S3RDetectorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title('USRP 无人机 RF 开放集检测')
+        self.root.title('USRP 无人机 RF 检测')
         self.root.geometry('1100x720')
 
-        self.detector: S3RDetector | None = None
+        self.detector = None
         self.npy_data: np.ndarray | None = None
         self.npy_path: str | None = None
 
@@ -45,10 +46,11 @@ class S3RDetectorApp:
         main = ttk.Frame(self.root, padding=10)
         main.pack(fill=tk.BOTH, expand=True)
 
-        model_frame = ttk.LabelFrame(main, text='模型（训练 run 目录）', padding=8)
+        model_frame = ttk.LabelFrame(main, text='模型（S3R / ONNX）', padding=8)
         model_frame.pack(fill=tk.X, **pad)
 
-        ttk.Button(model_frame, text='选择 run 目录', command=self.pick_run_dir).grid(row=0, column=0, sticky=tk.W)
+        self.model_frame_btn = ttk.Button(model_frame, text='选择模型目录', command=self.pick_run_dir)
+        self.model_frame_btn.grid(row=0, column=0, sticky=tk.W)
         self.run_label = ttk.Label(model_frame, text='未加载', wraplength=900)
         self.run_label.grid(row=0, column=1, sticky=tk.W, padx=(10, 0))
         self.model_info = ttk.Label(model_frame, text='', foreground='#444')
@@ -57,7 +59,8 @@ class S3RDetectorApp:
         input_frame = ttk.LabelFrame(main, text='输入数据（Z-score STFT 谱图）', padding=8)
         input_frame.pack(fill=tk.X, **pad)
 
-        ttk.Button(input_frame, text='选择 NPY 文件', command=self.pick_npy).grid(row=0, column=0, sticky=tk.W)
+        self.input_frame_btn = ttk.Button(input_frame, text='选择 NPY 文件', command=self.pick_npy)
+        self.input_frame_btn.grid(row=0, column=0, sticky=tk.W)
         self.npy_label = ttk.Label(input_frame, text='未选择文件')
         self.npy_label.grid(row=0, column=1, sticky=tk.W, padx=(10, 0))
 
@@ -90,39 +93,49 @@ class S3RDetectorApp:
         result_frame = ttk.LabelFrame(main, text='检测结果', padding=8)
         result_frame.pack(fill=tk.BOTH, expand=True, **pad)
 
-        self.result_text = tk.Text(result_frame, height=24, wrap=tk.WORD, font=('Consolas', 10))
+        self.result_text = tk.Text(result_frame, height=24, wrap=tk.WORD, font=(LOG_FONT, 10))
         scroll = ttk.Scrollbar(result_frame, command=self.result_text.yview)
         self.result_text.configure(yscrollcommand=scroll.set)
         self.result_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
+    def _set_actions(self, state):
+        for button in (self.model_frame_btn, self.input_frame_btn, self.detect_btn):
+            button.config(state=state)
+
     def pick_run_dir(self):
-        path = filedialog.askdirectory(title='选择训练 run 目录（含 evaluation_results.json）')
+        path = filedialog.askdirectory(title='选择 S3R 训练目录或 ONNX 分类目录')
         if not path:
             return
         self._load_detector_async(path)
 
     def _load_detector_async(self, run_dir: str):
         self.status_label.config(text='正在加载模型…')
-        self.detect_btn.config(state=tk.DISABLED)
+        self._set_actions(tk.DISABLED)
 
         def worker():
             err = None
             detector = None
             try:
-                detector = S3RDetector(run_dir)
+                detector = load_detector(run_dir)
             except Exception as exc:
                 err = exc
 
             def done():
-                self.detect_btn.config(state=tk.NORMAL)
+                self._set_actions(tk.NORMAL)
                 if err:
                     self.status_label.config(text='加载失败')
                     messagebox.showerror('加载失败', str(err))
                     return
                 self.detector = detector
-                cfg = detector.summary()
                 self.run_label.config(text=run_dir)
+                if isinstance(detector, OnnxClassifier):
+                    self.model_info.config(
+                        text=f'ONNX 闭集分类 · {len(detector.known_classes)} 类 · {detector.output}'
+                    )
+                    self.status_label.config(text='模型已加载')
+                    return
+                cfg = detector.summary()
                 inf = cfg.eval_cfg.get('s3r_inference') or {}
                 self.model_info.config(
                     text=(
@@ -135,9 +148,9 @@ class S3RDetectorApp:
                 )
                 self.status_label.config(text='模型已加载')
 
-            self.root.after(0, done)
+            return done
 
-        threading.Thread(target=worker, daemon=True).start()
+        run_task(self.root, worker)
 
     def pick_npy(self):
         path = filedialog.askopenfilename(
@@ -147,7 +160,11 @@ class S3RDetectorApp:
         if not path:
             return
         try:
-            data = np.load(path, mmap_mode='r')
+            data = np.load(path, mmap_mode='r', allow_pickle=False)
+            if data.ndim == 3:
+                data = data[np.newaxis, ...]
+            if data.ndim != 4 or not len(data):
+                raise ValueError('请选择单个或批量的 Z-score 谱图')
             self.npy_data = data
             self.npy_path = path
             self.npy_label.config(text=f'{os.path.basename(path)}  shape={data.shape}  dtype={data.dtype}')
@@ -156,7 +173,7 @@ class S3RDetectorApp:
 
     def run_detect(self):
         if self.detector is None:
-            messagebox.showwarning('提示', '请先选择并加载 run 目录')
+            messagebox.showwarning('提示', '请先选择并加载模型目录')
             return
         if self.npy_data is None:
             messagebox.showwarning('提示', '请先选择 NPY 文件')
@@ -177,21 +194,24 @@ class S3RDetectorApp:
             return
 
         self.status_label.config(text='检测中…')
-        self.detect_btn.config(state=tk.DISABLED)
+        self._set_actions(tk.DISABLED)
         detector = self.detector
-        input_shape = detector.input_shape
+        path = self.npy_path
 
         def worker():
             err = None
             lines = []
             preds = []
             try:
-                x = prepare_batch(batch, input_shape)
-                preds = detector.predict_batch(x)
-                known_n = sum(1 for p in preds if p.is_known)
-                unknown_n = len(preds) - known_n
-                lines.append(f'文件: {self.npy_path}')
-                lines.append(f'样本数: {len(preds)}  已知: {known_n}  未知: {unknown_n}\n')
+                preds = detector.predict_batch(batch)
+                lines.append(f'文件: {path}')
+                if isinstance(detector, OnnxClassifier):
+                    format_prediction = prediction_line
+                    lines.append(f'样本数: {len(preds)}  闭集分类\n')
+                else:
+                    from usrp_detector.s3r_inference_engine import format_prediction
+                    known_n = sum(1 for p in preds if p.is_known)
+                    lines.append(f'样本数: {len(preds)}  已知: {known_n}  未知: {len(preds) - known_n}\n')
                 show_max = min(len(preds), 50)
                 for i in range(show_max):
                     lines.append(f'--- 样本 {indices[i]} ---')
@@ -203,7 +223,7 @@ class S3RDetectorApp:
                 err = exc
 
             def done():
-                self.detect_btn.config(state=tk.NORMAL)
+                self._set_actions(tk.NORMAL)
                 self.result_text.delete('1.0', tk.END)
                 if err:
                     self.status_label.config(text='检测失败')
@@ -212,9 +232,9 @@ class S3RDetectorApp:
                 self.result_text.insert(tk.END, '\n'.join(lines))
                 self.status_label.config(text=f'完成 — {len(preds)} 样本')
 
-            self.root.after(0, done)
+            return done
 
-        threading.Thread(target=worker, daemon=True).start()
+        run_task(self.root, worker)
 
 
 def main():
@@ -226,6 +246,7 @@ def main():
                 pass
 
     root = tk.Tk()
+    configure_tk_cjk(root)
     try:
         style = ttk.Style()
         if 'vista' in style.theme_names():

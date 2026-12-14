@@ -1,11 +1,11 @@
 """
 USRP 实时开放集检测 GUI。
 
-启动（工作目录 DroneDetect_V2，解释器 tf210）:
+启动:
   python usrp_detector/usrp_realtime_app.py
 
 依赖:
-  - 已训练 run 目录（权重 + S3R 边界）
+  - S3R 训练目录或 ONNX 分类目录
   - 实时模式需 PyUHD；无硬件可用「DAT 回放」调试
 """
 
@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 import sys
-import threading
+from collections import deque
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -24,16 +24,24 @@ if __package__ in (None, ''):
         if p not in sys.path:
             sys.path.insert(0, p)
 
-# S3RDetector 依赖 TensorFlow，改为「加载模型」时延迟导入，无 TF 也能启动界面。
-from usrp_realtime import (
-    DEFAULT_PREPROCESS,
-    DatReplayer,
-    N310_DEFAULT,
-    RealtimeS3RPipeline,
-    UHDReceiver,
-    USRPConfig,
-    _HAS_UHD,
-)
+from usrp_detector.inference import load_detector, prediction_line
+from usrp_detector.ui_tasks import run_task, session_summary
+from usrp_detector.ui_font import LOG_FONT, configure_tk_cjk
+
+# The original usrp_realtime module uses a sibling import of iq_preprocess.
+if __package__:
+    try:
+        from . import usrp_realtime as rt
+    except ModuleNotFoundError as exc:
+        if exc.name != 'iq_preprocess':
+            raise
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from . import usrp_realtime as rt
+else:
+    import usrp_realtime as rt
+
+DEFAULT_PREPROCESS, N310_DEFAULT = rt.DEFAULT_PREPROCESS, rt.N310_DEFAULT
+_HAS_UHD = rt._HAS_UHD
 
 
 class USRPRealtimeApp:
@@ -42,12 +50,14 @@ class USRPRealtimeApp:
         self.root.title('USRP N310 实时无人机 RF 检测')
         self.root.geometry('900x640')
 
-        self.detector: S3RDetector | None = None
-        self.pipeline: RealtimeS3RPipeline | None = None
+        self.detector = None
+        self.pipeline: rt.RealtimeS3RPipeline | None = None
+        self._events = deque()
         self.source = None
         self._running = False
 
         self._build_ui()
+        self.root.protocol('WM_DELETE_WINDOW', self._on_close)
 
     def _build_ui(self):
         pad = {'padx': 8, 'pady': 5}
@@ -57,7 +67,8 @@ class USRPRealtimeApp:
         # 模型
         mf = ttk.LabelFrame(main, text='1. 加载模型', padding=8)
         mf.pack(fill=tk.X, **pad)
-        ttk.Button(mf, text='选择 run 目录', command=self.load_model).grid(row=0, column=0)
+        self.model_btn = ttk.Button(mf, text='选择 S3R / ONNX 目录', command=self.load_model)
+        self.model_btn.grid(row=0, column=0)
         self.model_lbl = ttk.Label(mf, text='未加载')
         self.model_lbl.grid(row=0, column=1, padx=8, sticky=tk.W)
 
@@ -94,7 +105,7 @@ class USRPRealtimeApp:
         uf2.grid(row=3, column=0, columnspan=4, sticky=tk.W, pady=(4, 0))
         ttk.Label(
             uf2,
-            text='N310 万兆: PC 设 192.168.20.1/24 MTU9000；千兆口 192.168.10.1；先 uhd_find_devices'
+            text='N310 万兆: PC 设 192.168.20.1/24 MTU9000；千兆口 192.168.10.1；先 uhd_find_devices',
             foreground='#555',
         ).pack(side=tk.LEFT)
 
@@ -110,45 +121,48 @@ class USRPRealtimeApp:
             main,
             text=(
                 f'每 {DEFAULT_PREPROCESS.segment_length}s ({DEFAULT_PREPROCESS.samples_per_segment / 1e6:.1f}M 样点) '
-                f'→ STFT {DEFAULT_PREPROCESS.crop_size}×{DEFAULT_PREPROCESS.time_size} → Z-score → Rim-3σ 推断'
+                f'→ STFT {DEFAULT_PREPROCESS.crop_size}×{DEFAULT_PREPROCESS.time_size} → Z-score → S3R 或 ONNX 推断'
             ),
             foreground='#555',
         ).pack(anchor=tk.W, **pad)
 
         rf = ttk.LabelFrame(main, text='实时结果', padding=8)
         rf.pack(fill=tk.BOTH, expand=True, **pad)
-        self.result = tk.Text(rf, height=18, font=('Consolas', 11), wrap=tk.WORD)
+        self.result = tk.Text(rf, height=18, font=(LOG_FONT, 11), wrap=tk.WORD)
         self.result.pack(fill=tk.BOTH, expand=True)
 
     def load_model(self):
-        path = filedialog.askdirectory(title='选择训练 run 目录')
+        path = filedialog.askdirectory(title='选择 S3R 训练目录或 ONNX 分类目录')
         if not path:
             return
         self.status.config(text='加载模型…')
+        self.model_btn.config(state=tk.DISABLED)
+        self.start_btn.config(state=tk.DISABLED)
 
         def work():
             err = None
             det = None
             try:
-                from s3r_inference_engine import S3RDetector  # 延迟导入，避免无 TF 时启动失败
-                det = S3RDetector(path)
+                det = load_detector(path)
             except Exception as exc:
                 err = exc
 
             def done():
+                self.model_btn.config(state=tk.NORMAL)
+                self.start_btn.config(state=tk.NORMAL)
                 if err:
                     messagebox.showerror('失败', str(err))
                     self.status.config(text='加载失败')
                     return
                 self.detector = det
                 self.model_lbl.config(
-                    text=f"{path}  |  {', '.join(det.known_classes)}"
+                    text=f"{os.path.basename(path)}  |  {len(det.known_classes)} 类"
                 )
                 self.status.config(text='模型已加载')
 
-            self.root.after(0, done)
+            return done
 
-        threading.Thread(target=work, daemon=True).start()
+        run_task(self.root, work)
 
     def pick_dat(self):
         p = filedialog.askopenfilename(filetypes=[('DAT', '*.dat'), ('All', '*.*')])
@@ -157,23 +171,23 @@ class USRPRealtimeApp:
             self.dat_lbl.config(text=os.path.basename(p))
             self.src_mode.set('dat')
 
-    def _on_pred(self, pred, elapsed_ms):
-        def ui():
-            if isinstance(pred, Exception):
-                self.result.insert(tk.END, f'[错误] {pred}\n')
-            elif pred is None:
-                self.result.insert(tk.END, '[错误] 推断失败\n')
-            else:
-                tag = '已知' if pred.is_known else '未知'
-                line = (
-                    f"[{tag}] {pred.class_name}  margin={pred.min_margin:.3f}  "
-                    f"latency={elapsed_ms:.0f}ms\n"
-                )
-                self.result.insert(tk.END, line)
-                self.result.see(tk.END)
-            self.status.config(text=f'运行中 — 最近 {elapsed_ms:.0f} ms/帧')
+    def _on_close(self):
+        if self._running:
+            self._stop_run()
+        self.root.destroy()
 
-        self.root.after(0, ui)
+    def _show_results(self):
+        error = None
+        while self._events:
+            pred, elapsed_ms = self._events.popleft()
+            if isinstance(pred, Exception) or pred is None:
+                error = pred if pred is not None else RuntimeError('推断失败')
+                self.result.insert(tk.END, f'[错误] {error}\n')
+            else:
+                self.result.insert(tk.END, f'{prediction_line(pred)}  latency={elapsed_ms:.0f}ms\n')
+                self.status.config(text=f'运行中 — 最近 {elapsed_ms:.0f} ms/帧')
+            self.result.see(tk.END)
+        return error
 
     def toggle_run(self):
         if self._running:
@@ -188,39 +202,62 @@ class USRPRealtimeApp:
             messagebox.showwarning('提示', '请选择 .dat 文件')
             return
 
-        self.pipeline = RealtimeS3RPipeline(self.detector, on_result=self._on_pred)
+        results = self._events = deque()
+        pipeline = rt.RealtimeS3RPipeline(
+            self.detector, on_result=lambda pred, ms: results.append((pred, ms)),
+        )
+
+        def refresh():
+            if self.pipeline is not pipeline or not self._running:
+                return
+            error = self._show_results() or getattr(self.source, 'error', None)
+            if error:
+                self._stop_run()
+                messagebox.showerror('检测失败', str(error))
+                return
+            self.root.after(100, refresh)
+
+        self.pipeline = pipeline
         self.pipeline.start()
 
         try:
             if mode == 'uhd':
-                cfg = USRPConfig(
+                cfg = rt.USRPConfig(
                     addr=self.addr_var.get().strip(),
                     centre_freq=float(self.freq_var.get()) * 1e9,
                     gain=float(self.gain_var.get()),
                     antenna=self.ant_var.get().strip(),
                 )
-                self.source = UHDReceiver(cfg, self.pipeline)
+                if sys.platform == 'darwin':
+                    cfg.recv_frame_size = 0
+                self.source = rt.UHDReceiver(cfg, self.pipeline)
             else:
-                self.source = DatReplayer(self.dat_path, self.pipeline)
+                self.source = rt.DatReplayer(self.dat_path, self.pipeline)
             self.source.start()
         except Exception as exc:
             self.pipeline.stop()
+            self.pipeline = self.source = None
             messagebox.showerror('启动失败', str(exc))
             return
 
         self._running = True
+        self.root.after(100, refresh)
+        self.model_btn.config(state=tk.DISABLED)
         self.start_btn.config(text='停止')
         self.result.insert(tk.END, f'--- 开始 ({mode}) ---\n')
         self.status.config(text='运行中…')
 
     def _stop_run(self):
-        if self.source:
-            self.source.stop()
-            self.source = None
-        if self.pipeline:
-            self.pipeline.stop()
-            self.pipeline = None
         self._running = False
+        stats = self.source.stop() if self.source else None
+        if self.pipeline:
+            stats = self.pipeline.stop() or stats
+            self._show_results()
+            summary = session_summary(getattr(rt, 'transport', None), stats, self.source)
+            self.result.insert(tk.END, summary)
+            self.result.see(tk.END)
+        self.pipeline = self.source = None
+        self.model_btn.config(state=tk.NORMAL)
         self.start_btn.config(text='开始实时检测')
         self.status.config(text='已停止')
         self.result.insert(tk.END, '--- 停止 ---\n')
@@ -234,6 +271,7 @@ def main():
             except Exception:
                 pass
     root = tk.Tk()
+    configure_tk_cjk(root)
     USRPRealtimeApp(root)
     root.mainloop()
 

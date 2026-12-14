@@ -32,7 +32,7 @@ TIME_SIZE = 512
 CROP_SIZE = 512
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_RECORDINGS = Path(r"E:\USRP\recordings")
+DEFAULT_RECORDINGS = Path(r"E:\USRP\recordings") if os.name == "nt" else Path.home() / "USRP" / "recordings"
 DEFAULT_OUTPUT = SCRIPT_DIR / "output" / "stft_512x512"
 
 

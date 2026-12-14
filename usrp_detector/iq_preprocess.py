@@ -75,15 +75,14 @@ def compute_complex_stft(
         noverlap=cfg.n_fft - hop_length,
         return_onesided=False,
     )
-    stft_real = np.real(zxx)
-    stft_imag = np.imag(zxx)
-    if cfg.freq_size and stft_real.shape[0] > 1:
-        stft_real = zoom(stft_real, (cfg.freq_size / stft_real.shape[0], 1), order=1)
-        stft_imag = zoom(stft_imag, (cfg.freq_size / stft_imag.shape[0], 1), order=1)
-    if cfg.time_size and stft_real.shape[1] > 1:
-        stft_real = zoom(stft_real, (1, cfg.time_size / stft_real.shape[1]), order=1)
-        stft_imag = zoom(stft_imag, (1, cfg.time_size / stft_imag.shape[1]), order=1)
-    return np.stack([stft_real, stft_imag], axis=0)
+    # 双线性插值等价于依次对两轴线性插值，避免先生成 512 × 全时长的中间谱。
+    # SciPy 对复数的实部和虚部分别插值，合并后仅有浮点舍入差异。
+    freq_bins, time_bins = zxx.shape
+    freq_scale = cfg.freq_size / freq_bins if cfg.freq_size and freq_bins > 1 else 1
+    time_scale = cfg.time_size / time_bins if cfg.time_size and time_bins > 1 else 1
+    if freq_scale != 1 or time_scale != 1:
+        zxx = zoom(zxx, (freq_scale, time_scale), order=1)
+    return np.stack((zxx.real, zxx.imag), axis=0)
 
 
 def fftshift_crop(stft_stack: np.ndarray, crop_size: int = DEFAULT_PREPROCESS.crop_size) -> np.ndarray:

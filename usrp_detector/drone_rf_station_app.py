@@ -6,14 +6,15 @@
 
 模式:
   1. 采集与可视化 — 仅采 .dat + 片段 STFT 预览（等同 MATLAB 采集后看图）
-  2. 全流程实时检测 — 采集 → STFT+Z-score → Rim-3σ 推断
+  2. 全流程实时检测 — 采集 → STFT+Z-score → S3R 或 ONNX 推断
 """
 
 from __future__ import annotations
 
 import os
 import sys
-import threading
+from collections import deque
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -26,30 +27,31 @@ from matplotlib.figure import Figure
 import numpy as np
 
 _pkg = os.path.dirname(os.path.abspath(__file__))
-_root = os.path.dirname(_pkg)  # .../Desktop/USRP
+_root = os.path.dirname(_pkg)
 if __package__ in (None, ''):
     for p in (_root, _pkg):
         if p not in sys.path:
             sys.path.insert(0, p)
 
-from iq_preprocess import DEFAULT_PREPROCESS, iq_to_zscore_spectrogram
-from n310_stream import (
-    FS_60,
-    HAS_UHD,
-    HW_RATE_PRESETS,
-    N310Config,
-    N310LiveStream,
-    N310Recorder,
-    decim_for_hw_rate_mhz,
-    display_spectrogram_db,
-    load_dat_matlab,
-    signal_quality,
-)
-# 注意: S3RDetector 依赖 TensorFlow 与上级模型脚本，采集功能并不需要它，
-# 因此改为「加载模型」时才延迟导入，保证无模型/无 TF 的机器也能打开做采集。
+from usrp_detector.inference import load_detector, prediction_line
+from usrp_detector.ui_tasks import run_task, session_summary
+from usrp_detector.ui_font import LOG_FONT, UI_FONT, configure_matplotlib_cjk, configure_tk_cjk
+from usrp_detector.iq_preprocess import DEFAULT_PREPROCESS, iq_to_zscore_spectrogram
 
-# 采集数据默认落 E 盘，避免占满 C 盘；可在界面改「数据根目录」
-DEFAULT_RECORD_ROOT = r'E:\USRP\recordings'
+if __package__:
+    from . import n310_stream as n310
+else:
+    import n310_stream as n310
+
+FS_60, HAS_UHD = n310.FS_60, n310.HAS_UHD
+HW_RATE_PRESETS = n310.HW_RATE_PRESETS
+N310Config, N310LiveStream, N310Recorder = n310.N310Config, n310.N310LiveStream, n310.N310Recorder
+decim_for_hw_rate_mhz = n310.decim_for_hw_rate_mhz
+display_spectrogram_db = n310.display_spectrogram_db
+load_dat_matlab, signal_quality = n310.load_dat_matlab, n310.signal_quality
+
+DEFAULT_RECORD_ROOT = (r'E:\USRP\recordings' if os.name == 'nt'
+                       else os.path.join(os.path.expanduser('~'), 'USRP', 'recordings'))
 
 # 与 MATLAB Receiver_N310_base.m 一致的飞行状态定义
 STATE_LABELS = (('ON', '开机不起飞'), ('HO', '起飞悬停'), ('FY', '平移'))
@@ -119,7 +121,7 @@ class DroneRFStationApp:
         self.root.minsize(1100, 720)
         self.root.geometry('1280x800')
 
-        self.detector: S3RDetector | None = None
+        self.detector = None
         self.model_path: str | None = None
         self.iq_60: np.ndarray | None = None
         self.iq_source_label = ''
@@ -127,7 +129,9 @@ class DroneRFStationApp:
         self._live_running = False
         self._record_running = False
         self._infer_stats = {'known': 0, 'unknown': 0, 'total': 0}
-        self._infer_lock = threading.Lock()
+        self._live_results = deque()
+        self._preview = deque(maxlen=1)
+        self._progress = 0
 
         self._build_layout()
         self._bind_keys()
@@ -141,7 +145,7 @@ class DroneRFStationApp:
         left.grid(row=0, column=0, sticky='ns')
         left.grid_propagate(False)
 
-        ttk.Label(left, text='USRP N310', font=('Segoe UI', 11, 'bold')).pack(anchor='w')
+        ttk.Label(left, text='USRP N310', font=(UI_FONT, 11, 'bold')).pack(anchor='w')
         uhd_txt = 'PyUHD 已就绪' if HAS_UHD else '未检测到 PyUHD'
         uhd_color = '#1a7f37' if HAS_UHD else '#a11'
         ttk.Label(left, text=uhd_txt, foreground=uhd_color).pack(anchor='w', pady=(0, 8))
@@ -170,7 +174,8 @@ class DroneRFStationApp:
 
         mdl = ttk.LabelFrame(left, text='检测模型（全流程用）', padding=6)
         mdl.pack(fill='x', pady=4)
-        ttk.Button(mdl, text='选择 run 目录…', command=self._load_model).pack(fill='x')
+        self.model_btn = ttk.Button(mdl, text='选择 S3R / ONNX 模型目录…', command=self._load_model)
+        self.model_btn.pack(fill='x')
         self.model_lbl = ttk.Label(mdl, text='未加载', wraplength=260, foreground='#444')
         self.model_lbl.pack(anchor='w', pady=(6, 0))
 
@@ -263,7 +268,7 @@ class DroneRFStationApp:
         if hw >= 60:
             net = '网口约 {:.1f} Gbps，建议万兆'.format(gbps)
         elif hw >= 28:
-            net = '网口约 {:.1f} Gbps，适合千兆'.format(gbps)
+            net = '净载荷约 {:.2f} Gbps，建议万兆'.format(gbps)
         else:
             net = '网口约 {:.2f} Gbps，千兆宽裕'.format(gbps)
         return f'硬件 {hw} MS/s → 输出 60 MS/s\n{net}'
@@ -274,7 +279,7 @@ class DroneRFStationApp:
 
     def _n310_cfg(self) -> N310Config:
         hw_mhz = float(self.hw_rate_var.get())
-        return N310Config(
+        cfg = N310Config(
             addr=self.addr_var.get().strip(),
             centre_freq=float(self.freq_var.get()) * 1e9,
             gain=float(self.gain_var.get()),
@@ -282,6 +287,10 @@ class DroneRFStationApp:
             decim_factor=decim_for_hw_rate_mhz(hw_mhz),
             segment_sec=self._seg_sec(),
         )
+        if sys.platform == 'darwin':
+            cfg.recv_frame_size = 0  # 交给 UHD 协商
+            cfg.warmup_frames = 8
+        return cfg
 
     def _seg_sec(self) -> float:
         return float(self.seg_var.get())
@@ -318,6 +327,8 @@ class DroneRFStationApp:
         if os.path.isdir(target_dir):
             for name in os.listdir(target_dir):
                 stem, ext = os.path.splitext(name)
+                if name.lower().endswith('.dat.json'):
+                    stem, ext = name[:-9], '.dat'
                 if ext.lower() == '.dat' and stem.isdigit():
                     idx = max(idx, int(stem) + 1)
         return idx
@@ -368,12 +379,15 @@ class DroneRFStationApp:
         ttk.Label(bar, text='录制时长 s').pack(side=tk.LEFT, padx=(16, 4))
         self.dur_var = tk.StringVar(value='2.0')
         ttk.Entry(bar, textvariable=self.dur_var, width=6).pack(side=tk.LEFT)
+        ttk.Label(bar, text='开采倒计时 s').pack(side=tk.LEFT, padx=(16, 4))
+        self.delay_var = tk.StringVar(value='15' if sys.platform == 'darwin' else '0')
+        ttk.Entry(bar, textvariable=self.delay_var, width=5).pack(side=tk.LEFT)
         self.record_prog = ttk.Progressbar(bar, length=180, mode='determinate')
         self.record_prog.pack(side=tk.LEFT, padx=12)
 
         info = ttk.Frame(tab)
         info.grid(row=1, column=0, sticky='ew')
-        self.qual_lbl = ttk.Label(info, text='信号: —', font=('Consolas', 10))
+        self.qual_lbl = ttk.Label(info, text='信号: —', font=(LOG_FONT, 10))
         self.qual_lbl.pack(side=tk.LEFT)
         ttk.Label(info, text='预览片段').pack(side=tk.LEFT, padx=(24, 4))
         self.seg_slider = ttk.Scale(info, from_=0, to=0, orient=tk.HORIZONTAL, command=self._on_seg_slide)
@@ -406,11 +420,11 @@ class DroneRFStationApp:
         bar.grid(row=0, column=0, sticky='ew', pady=(0, 8))
         self.btn_live = ttk.Button(bar, text='▶ 开始实时检测', command=self._toggle_live)
         self.btn_live.pack(side=tk.LEFT)
-        self.live_stat = ttk.Label(bar, text='已知 0 | 未知 0 | 共 0', font=('Consolas', 10))
+        self.live_stat = ttk.Label(bar, text='已知 0 | 未知 0 | 共 0', font=(LOG_FONT, 10))
         self.live_stat.pack(side=tk.LEFT, padx=16)
         ttk.Label(
             bar,
-            text='需先加载模型；每片段自动 STFT+Z-score+Rim-3σ',
+            text='50 ms 分段 · STFT + Z-score',
             foreground='#555',
         ).pack(side=tk.RIGHT)
 
@@ -418,7 +432,7 @@ class DroneRFStationApp:
         paned.grid(row=1, column=0, sticky='nsew')
 
         log_frame = ttk.LabelFrame(paned, text='推断结果', padding=4)
-        self.log_text = tk.Text(log_frame, height=20, font=('Consolas', 10), wrap=tk.WORD)
+        self.log_text = tk.Text(log_frame, height=20, font=(LOG_FONT, 10), wrap=tk.WORD)
         sb = ttk.Scrollbar(log_frame, command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=sb.set)
         self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -440,33 +454,39 @@ class DroneRFStationApp:
         self.status.config(text=msg)
 
     def _load_model(self):
-        path = filedialog.askdirectory(title='选择训练 run 目录')
+        path = filedialog.askdirectory(title='选择 S3R 训练目录或 ONNX 分类目录')
         if not path:
             return
+        self.model_btn.config(state=tk.DISABLED)
+        self.btn_live.config(state=tk.DISABLED)
         self._set_status('加载模型…')
 
         def work():
             err = None
             det = None
             try:
-                from s3r_inference_engine import S3RDetector  # 延迟导入，避免无 TF 时启动失败
-                det = S3RDetector(path)
+                det = load_detector(path)
             except Exception as exc:
                 err = exc
 
             def done():
+                self.model_btn.config(state=tk.NORMAL)
+                self.btn_live.config(state=tk.NORMAL)
                 if err:
+                    self._set_status('模型加载失败')
                     messagebox.showerror('模型加载失败', str(err))
                     return
                 self.detector = det
                 self.model_path = path
-                classes = ', '.join(det.known_classes)
+                classes = ', '.join(det.known_classes[:4])
+                if len(det.known_classes) > 4:
+                    classes += f'… 共 {len(det.known_classes)} 类'
                 self.model_lbl.config(text=f'{os.path.basename(path)}\n[{classes}]')
                 self._set_status('模型已加载')
 
-            self.root.after(0, done)
+            return done
 
-        threading.Thread(target=work, daemon=True).start()
+        run_task(self.root, work)
 
     def _pick_save_dir(self):
         d = filedialog.askdirectory(initialdir=self.save_dir_var.get())
@@ -476,12 +496,26 @@ class DroneRFStationApp:
     def _set_iq(self, iq: np.ndarray, label: str):
         self.iq_60 = iq
         self.iq_source_label = label
-        n_seg = max(0, len(iq) // self._seg_samples_60() - 1)
-        self.seg_slider.config(to=max(0, n_seg))
-        self._show_segment(0)
+        n = self._seg_samples_60()
+        if n <= 0 or len(iq) < n:
+            raise ValueError('当前 DAT 不足一个完整片段，请检查片段时长')
+        nseg = len(iq) // n
+        self.seg_slider.config(to=nseg - 1)
+        # 用每段 p99，避免单个毛刺（1µs 尖峰）把滑条钉在空段
+        scores = []
+        stride = 64
+        for i in range(nseg):
+            amp = np.abs(iq[i * n:(i + 1) * n:stride])
+            scores.append(float(np.percentile(amp, 99)))
+        idx = int(np.argmax(scores))
+        self.seg_slider.set(idx)
+        self._show_segment(idx)
         q = signal_quality(iq)
         self.qual_lbl.config(
-            text=f"信号: |IQ|max={q['max']:.4f}  p99={q['p99']:.4f}  — {q['message']}",
+            text=(
+                f"信号: |IQ|max={q['max']:.4f}  p99={q['p99']:.4f}  — {q['message']}"
+                f"  | 最强段 #{idx} @ {idx * self._seg_sec():.2f}s"
+            ),
         )
 
     def _open_dat(self):
@@ -529,13 +563,24 @@ class DroneRFStationApp:
     def _toggle_record(self):
         if self._record_running:
             return
+        if self._live_running:
+            messagebox.showwarning('采集', '请先停止实时检测')
+            return
         if not HAS_UHD:
             messagebox.showwarning('PyUHD', '未安装 PyUHD，无法采集。可先用「打开 .dat」预览。')
             return
         try:
             dur = float(self.dur_var.get())
-        except ValueError:
-            messagebox.showerror('参数', '录制时长无效')
+            delay_sec = float(self.delay_var.get())
+            cfg = self._n310_cfg()
+        except ValueError as exc:
+            messagebox.showerror('参数', f'请检查采集参数。{exc}')
+            return
+        if not np.isfinite(dur) or dur <= 0:
+            messagebox.showerror('参数', '录制时长须 > 0')
+            return
+        if not np.isfinite(delay_sec) or delay_sec < 0:
+            messagebox.showerror('参数', '倒计时不能为负')
             return
 
         path, path_err = self._resolve_save_path()
@@ -547,10 +592,23 @@ class DroneRFStationApp:
         self._record_running = True
         self.btn_record.config(text='采集中…', state=tk.DISABLED)
         self.record_prog['value'] = 0
-        cfg = self._n310_cfg()
-        seg_sec = self._seg_sec()
+        seg_sec = cfg.segment_sec
         hw_mhz = cfg.hw_sample_rate / 1e6
-        self._set_status(f'N310 采集中 ({hw_mhz:.2f} MS/s)…')
+        self._progress = 0
+
+        def update_progress():
+            if self._record_running:
+                self.record_prog.config(value=self._progress)
+                self.root.after(100, update_progress)
+
+        def start_recording(remaining):
+            if remaining > 0:
+                self._set_status(f'开始采集前倒计时 {remaining} s')
+                self.root.after(1000, start_recording, remaining - 1)
+            else:
+                self._set_status(f'N310 采集中 ({hw_mhz:.2f} MS/s)…')
+                update_progress()
+                run_task(self.root, work)
 
         def work():
             err = None
@@ -560,7 +618,7 @@ class DroneRFStationApp:
                 rec = N310Recorder(cfg)
 
                 def prog(p):
-                    self.root.after(0, lambda: self.record_prog.config(value=p * 100))
+                    self._progress = p * 100
 
                 result = rec.record(dur, path, on_progress=prog, segment_sec=seg_sec)
                 diag_path = os.path.splitext(path)[0] + '_diag.png'
@@ -577,15 +635,21 @@ class DroneRFStationApp:
                 self.btn_record.config(text='▶ 开始采集', state=tk.NORMAL)
                 self.record_prog['value'] = 0
                 if err:
+                    self._refresh_next_path()
                     messagebox.showerror('采集失败', str(err))
                     self._set_status('采集失败')
                     return
+                self._set_status('正在生成预览…')
+                self.root.update_idletasks()
                 self._set_iq(result.iq_60, path)
                 self._refresh_next_path()
 
                 msg = f'已保存:\n{path}\nIQ时长 {result.duration_sec:.2f}s（进度条按收满样点，不是墙上计时）'
                 if result.actual_hw_rate:
                     msg += f'\n硬件采样率 {result.actual_hw_rate / 1e6:.4f} MS/s'
+                session = getattr(result, 'metadata_path', None) or path + '.json'
+                if os.path.isfile(session):
+                    msg += f'\n会话记录 {session}'
                 if diag_path:
                     msg += f'\n诊断图: {os.path.basename(diag_path)}'
                 seg_ms = result.segment_sec * 1e3
@@ -593,9 +657,9 @@ class DroneRFStationApp:
                     f'\n已存 {result.complete_segments} 段×{seg_ms:.0f}ms'
                     f'（每段内部时间连续）'
                 )
-                if result.overflow_count:
+                if result.overflow_count or result.overflow_meta_path:
                     warn = (
-                        f'overflow×{result.overflow_count}：未凑满的半段已丢弃，'
+                        f'接收中断或时间戳异常（overflow×{result.overflow_count}），未凑满的半段已丢弃，'
                         f'只保留完整连续的 {seg_ms:.0f}ms 片段再拼接。\n'
                         f'丢弃硬件样点约 {result.dropped_hw_samples}；'
                         f'段与段之间可能有墙钟缺口，但按 {seg_ms:.0f}ms 从文件头切片时每段连续。\n'
@@ -604,14 +668,14 @@ class DroneRFStationApp:
                         warn += f'标记: {os.path.basename(result.overflow_meta_path)}\n'
                     warn += '建议先降到 30.72 MS/s；USB万兆满载 61.44 仍可能不稳。'
                     self._set_status(f'已保存（{result.complete_segments} 段连续）{path}')
-                    messagebox.showwarning('采集完成（overflow 已按段剔除）', f'{msg}\n\n⚠ {warn}')
+                    messagebox.showwarning('采集完成（中断处已重新分段）', f'{msg}\n\n⚠ {warn}')
                 else:
                     self._set_status(f'已保存 {path}')
                     messagebox.showinfo('采集完成', msg)
 
-            self.root.after(0, done)
+            return done
 
-        threading.Thread(target=work, daemon=True).start()
+        start_recording(round(delay_sec))
 
     def _toggle_live(self):
         if self._live_running:
@@ -624,58 +688,83 @@ class DroneRFStationApp:
             messagebox.showwarning('模型', '请先在左侧加载检测模型')
             return
 
+        if self._record_running:
+            messagebox.showwarning('检测', '请先等待录制完成')
+            return
+        try:
+            cfg = self._n310_cfg()
+            if cfg.segment_sec != DEFAULT_PREPROCESS.segment_length:
+                raise ValueError('模型预处理固定使用 0.05 秒的完整片段，请调整左侧片段时长。')
+        except ValueError as exc:
+            messagebox.showerror('参数', str(exc))
+            return
+
         self._infer_stats = {'known': 0, 'unknown': 0, 'total': 0}
         self.log_text.delete('1.0', tk.END)
-        self.log_text.insert(tk.END, '--- 实时检测开始 ---\n')
-        self._live_running = True
-        self.btn_live.config(text='■ 停止')
-        cfg = self._n310_cfg()
-        hw_mhz = cfg.hw_sample_rate / 1e6
-        self._set_status(f'检测运行中 ({hw_mhz:.2f} MS/s → 60 MS/s)…')
-
-        det = self.detector
-        seg_sec = self._seg_sec()
-        cfg = self._n310_cfg()
+        self._log('--- 实时检测开始 ---\n')
+        self.live_stat.config(text='等待首个片段')
+        detector = self.detector
+        # Give each session its own queues. A worker must never wait for Tk while
+        # the main thread is joining it. Ring views expire when on_seg returns.
+        results = self._live_results = deque()
+        previews = self._preview = deque(maxlen=1)
 
         def on_seg(seg, idx):
-            import time as _time
-            t0 = _time.perf_counter()
-            try:
-                spec = iq_to_zscore_spectrogram(seg)
-                with self._infer_lock:
-                    pred = det.predict(spec)
-                ms = (_time.perf_counter() - t0) * 1000
-                self.root.after(0, lambda s=seg, p=pred, i=idx, m=ms: self._on_live_pred(s, p, i, m))
-            except Exception as exc:
-                self.root.after(0, lambda e=exc, i=idx: self._log(f'[错误] seg{i}: {e}\n'))
+            t0 = time.perf_counter()
+            prediction = detector.predict(iq_to_zscore_spectrogram(seg))
+            results.append((idx, prediction, (time.perf_counter() - t0) * 1000))
+            previews.append((idx, seg.copy()))
 
-        def on_err(exc):
-            self.root.after(0, lambda: messagebox.showerror('USRP', str(exc)))
-            self.root.after(0, self._stop_live)
-
-        self.live_stream = N310LiveStream(
-            cfg, segment_sec=seg_sec,
-            on_segment_60=on_seg, on_error=on_err,
-        )
-        self.live_stream.start()
-
-    def _on_live_pred(self, seg, pred, idx, ms):
-        if not self._live_running:
+        options = {}
+        transport = getattr(n310, 'transport', None)
+        if transport is not None:
+            options['metadata_path'] = transport.session_path('live', self.save_dir_var.get())
+        try:
+            stream = N310LiveStream(cfg, segment_sec=cfg.segment_sec, on_segment_60=on_seg,
+                                    on_error=results.append, **options)
+            stream.start()
+        except Exception as exc:
+            messagebox.showerror('启动失败', str(exc))
             return
-        self._plot_spectrogram(
-            seg, self.ax_live, self.fig_live, self.canvas_live,
-            title=f'片段 {idx}',
-        )
-        tag = '已知' if pred.is_known else '未知'
-        self._infer_stats['total'] += 1
-        if pred.is_known:
-            self._infer_stats['known'] += 1
-        else:
-            self._infer_stats['unknown'] += 1
-        s = self._infer_stats
-        self.live_stat.config(text=f"已知 {s['known']} | 未知 {s['unknown']} | 共 {s['total']}")
-        line = f"[{tag}] {pred.class_name:8s}  margin={pred.min_margin:.3f}  {ms:.0f}ms\n"
-        self._log(line)
+        self.live_stream = stream
+        self._live_running = True
+        self.model_btn.config(state=tk.DISABLED)
+        self.btn_live.config(text='■ 停止')
+        self._set_status(f'检测运行中 ({cfg.hw_sample_rate / 1e6:.2f} MS/s → 60 MS/s)…')
+
+        def refresh():
+            if self.live_stream is not stream or not self._live_running:
+                return
+            error = self._show_results()
+            if error:
+                self._stop_live()
+                messagebox.showerror('实时检测', str(error))
+                return
+            if previews:
+                idx, seg = previews.pop()
+                self._plot_spectrogram(seg, self.ax_live, self.fig_live, self.canvas_live, title=f'片段 {idx}')
+            self.root.after(250, refresh)
+
+        self.root.after(100, refresh)
+
+    def _show_results(self):
+        error = None
+        while self._live_results:
+            item = self._live_results.popleft()
+            if isinstance(item, Exception):
+                error = item
+                self._log(f'[错误] {error}\n')
+                continue
+            idx, pred, ms = item
+            s = self._infer_stats
+            s['total'] += 1
+            if pred.is_known is None:
+                self.live_stat.config(text=f"闭集分类 | 共 {s['total']}")
+            else:
+                s['known' if pred.is_known else 'unknown'] += 1
+                self.live_stat.config(text=f"已知 {s['known']} | 未知 {s['unknown']} | 共 {s['total']}")
+            self._log(f'#{idx} {prediction_line(pred)}  {ms:.0f}ms\n')
+        return error
 
     def _log(self, text: str):
         self.log_text.insert(tk.END, text)
@@ -684,14 +773,22 @@ class DroneRFStationApp:
     def _stop_live(self):
         self._live_running = False
         if self.live_stream:
-            self.live_stream.stop()
+            stats = self.live_stream.stop()
+            self._show_results()
+            self._preview.clear()
+            self._log(session_summary(getattr(n310, 'transport', None), stats, self.live_stream))
             self.live_stream = None
+        self.model_btn.config(state=tk.NORMAL)
         self.btn_live.config(text='▶ 开始实时检测')
         self._log('--- 已停止 ---\n')
         self._set_status('已停止实时检测')
 
     def _on_close(self):
-        self._stop_live()
+        if self._record_running:
+            messagebox.showinfo('采集进行中', '请在录制及会话记录保存完成后关闭窗口。')
+            return
+        if self._live_running:
+            self._stop_live()
         self.root.destroy()
 
 
@@ -706,7 +803,9 @@ def main():
         plt.style.use('seaborn-v0_8-whitegrid')
     except Exception:
         pass
+    configure_matplotlib_cjk()
     root = tk.Tk()
+    configure_tk_cjk(root)
     try:
         ttk.Style().theme_use('vista')
     except Exception:

@@ -26,6 +26,15 @@ if _MODEL_ROOT not in sys.path:
 
 import numpy as np
 import tensorflow as tf
+
+if sys.platform == "darwin":
+    # Metal and CPU share memory. Request incremental allocation before building the model.
+    for gpu in tf.config.list_physical_devices("GPU"):
+        try:
+            tf.config.experimental.set_memory_growth(gpu, True)
+        except (RuntimeError, ValueError):
+            pass  # TensorFlow may already be initialized by the host application.
+
 from keras.optimizers import Adam
 
 import work_2_CMSDTN_TCN_model as cms

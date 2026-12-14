@@ -1,0 +1,24 @@
+# conda env create --prefix "$HOME/venvs/work3-m5" --file environment-m5.yml
+name: work3-m5
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.11
+  - uhd=3.15.0.0=py311h5b7d456_10
+  - boost-cpp=1.78
+  - tk=8.6
+  - numpy=1.26.4
+  - libblas=*=*accelerate
+  - setuptools<81
+  - pip
+  - pip:
+      - scipy==1.16.3
+      - matplotlib==3.10.9
+      - tensorflow==2.15.1
+      - keras==2.15.0
+      - tensorflow-metal==1.1.0
+      - mlx==0.32.5
+      - onnxruntime==1.32.0
+      - coremltools==9.0
+      - protobuf>=4.25.8,<5

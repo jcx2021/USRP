@@ -28,3 +28,23 @@ drivers/
 *.log
 thumbs.db
 Desktop.ini
+
+# macOS 与本地推理、采集结果
+.DS_Store
+*.dylib
+*.onnx
+*.keras
+*.dat.json
+*.jsonl
+*.writing
+*.mlmodel
+*.mlpackage/
+*.mlmodelc/
+results/
+models/
+private/
+cfr_dmn_m5/*.json
+cfr_dmn_m5/reference/
+encoder_cfr_dmn_mlx.json
+mac_m5_env_report.json
+cfr_dmn_m5*.zip

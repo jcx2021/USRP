@@ -253,8 +253,8 @@ class UHDReceiver(_Source):
             session.data.update(segment_samples=segmenter.seg_out, raw_segment_samples=segmenter.hw_need,
                                 warmup_packets=self.cfg.warmup_frames, resample_up=p, resample_down=q)
             opened = transport.open_stream(uhd, self.cfg, rate)
-            actual = session.readback(opened)
-            transport.receive_live(uhd, opened, actual, self.pipeline._ring, self._stop,
+            clock = session.readback(opened)
+            transport.receive_live(uhd, opened, clock, self.pipeline._ring, self._stop,
                                    self.cfg.warmup_frames,
                                    guard_samples=max(0, self.cfg.overflow_guard_hw_samples))
         except Exception as exc:

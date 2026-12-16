@@ -15,6 +15,8 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "cfr_dmn_m5"
 
+from usrp_detector import station_stream as transport
+
 
 def run_capture(args):
     if args.station is None:
@@ -35,40 +37,30 @@ def run_capture(args):
     if sys.platform == "darwin" and hasattr(cfg, "recv_frame_size"):
         cfg.recv_frame_size = 0  # Let UHD negotiate the frame length for this adapter.
     out_count = args.frames * 3_000_000
-    raw = np.empty(args.frames * 3_072_000, dtype=np.complex64)
+    raw_segment_samples = 3_072_000
+    raw = np.empty(args.frames * raw_segment_samples, dtype=np.complex64)
     opened = rx._open_rx_stream(cfg)
     device, stream, channel, buffer, metadata = opened[:5]
     # Older UHD 3.15 stations do not return a sixth value.
     rate = float(opened[5] if len(opened) == 6 else device.get_rx_rate(channel))
     if not np.isfinite(rate) or abs(rate - 61_440_000) > 0.5:
         raise RuntimeError(f"N310 returned {rate:g} samples/s; expected 61440000")
+    clock = transport.RxClock(rate, device.get_master_clock_rate())
+    continuity = transport.RxContinuity()
     sleep(0.2)
-    cmd = uhd.types.StreamCMD(uhd.types.StreamMode.start_cont)
-    cmd.stream_now = True
-    first_tick, pos, packets = None, 0, 0
+    pos = 0
     start = perf_counter()
     started_at = datetime.now(timezone.utc).isoformat()
-    stream.issue_stream_cmd(cmd)
-    try:
+    with transport.receiving(uhd, stream):
         while pos < raw.size:
-            count = stream.recv(buffer, metadata)
-            if metadata.error_code != uhd.types.RXMetadataErrorCode.none:
-                raise RuntimeError(f"RX failed at raw sample {pos}: {metadata.strerror()}")
-            if getattr(metadata, "out_of_sequence", False):
-                raise RuntimeError(f"out-of-sequence RX at raw sample {pos}")
-            if count <= 0 or not getattr(metadata, "has_time_spec", False) or getattr(metadata, "time_spec", None) is None:
-                raise RuntimeError(f"missing samples or hardware timestamp at raw sample {pos}")
-            tick = metadata.time_spec.to_ticks(rate)
-            if first_tick is None:
-                first_tick = tick
-            if tick != first_tick + pos:
-                raise RuntimeError(f"non-contiguous hardware timestamp at raw sample {pos}: {tick}")
+            count = int(stream.recv(buffer, metadata))
+            try:
+                continuity.check(uhd.types, metadata, count, clock, strict=True)
+            except RuntimeError as exc:
+                raise RuntimeError(f"RX failed at raw sample {pos}: {exc}") from exc
             take = min(count, raw.size - pos)
             raw[pos:pos + take] = buffer[:take]
             pos += take
-            packets += 1
-    finally:
-        stream.issue_stream_cmd(uhd.types.StreamCMD(uhd.types.StreamMode.stop_cont))
     wall_s = perf_counter() - start
     iq = rx.resample_hw_to_60mhz(raw, out_count)
     if len(iq) != out_count:
@@ -83,10 +75,15 @@ def run_capture(args):
         "source": "N310 receive-only timestamp-checked capture", "capture_file": args.out.name,
         "capture_started_utc": started_at,
         "sha256": digest.hexdigest(), "format": "float32 little-endian interleaved I/Q", "actual_rx_rate_hz": rate,
+        "actual_master_clock_hz": clock.master_rate,
         "sample_rate_hz": 60_000_000, "resample_up": 125, "resample_down": 128,
         "raw_samples": pos, "dat_samples": len(iq), "segment_samples": 3_000_000,
-        "first_rx_sample_tick": first_tick, "last_rx_sample_tick": first_tick + pos - 1,
-        "recv_calls": packets, "rx_errors": 0, "timestamp_gaps": 0, "capture_wall_s": wall_s,
+        "raw_segment_samples": raw_segment_samples,
+        "segment_ticks": [continuity.first_tick + i * raw_segment_samples for i in range(args.frames)],
+        "first_rx_sample_tick": continuity.first_tick, "last_rx_sample_tick": continuity.first_tick + pos - 1,
+        "recv_calls": continuity.recv_calls, "rx_errors": continuity.rx_errors,
+        "timestamp_gaps": continuity.timestamp_gaps, "hardware_overflows": continuity.hardware_overflows,
+        "capture_wall_s": wall_s,
         "center_hz": cfg.centre_freq, "gain_db": cfg.gain, "antenna": cfg.antenna,
         "rx_channel": channel, "rx_subdev_spec": cfg.rx_subdev_spec, "capture_note": args.note,
     }

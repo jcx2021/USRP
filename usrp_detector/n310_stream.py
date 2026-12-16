@@ -347,11 +347,11 @@ class N310Recorder:
             # 固定时长录制先收满原始段，停流后再逐段重采样，避免阻塞 recv。
             raw = np.empty(n_need * size, dtype=np.complex64)
             opened = _open_rx_stream(self.cfg)
-            rate = session.readback(opened)
+            clock = session.readback(opened)
             last_progress = time.monotonic()
             with transport.receiving(uhd, opened[1]):
                 for chunk in transport.rx_chunks(
-                    uhd, opened, rate, rx, reset_partial, warmup=self.cfg.warmup_frames,
+                    uhd, opened, clock, rx, reset_partial, warmup=self.cfg.warmup_frames,
                     guard_samples=self.cfg.guard_samples, strict=strict,
                 ):
                     take = min(chunk.size, raw.size - pos)
@@ -392,7 +392,7 @@ class N310Recorder:
                           last_rx_sample_tick=segment_ticks[-1] + size - 1)
             return RecordResult(
                 save_path, iq, iq.size / out_rate, quality,
-                overflow_count=rx.hardware_overflows, actual_hw_rate=rate,
+                overflow_count=rx.hardware_overflows, actual_hw_rate=clock.sample_rate,
                 dropped_hw_samples=dropped, overflow_meta_path=meta_path,
                 overflow_at_segment=overflow_at_seg, complete_segments=n_need, segment_sec=seg_sec,
             )
@@ -463,9 +463,9 @@ class N310LiveStream:
                                 resample_up=self._segmenter.resample_p,
                                 resample_down=self._segmenter.resample_q)
             opened = _open_rx_stream(self.cfg)
-            rate = session.readback(opened)
+            clock = session.readback(opened)
             worker.start()
-            transport.receive_live(uhd, opened, rate, self._ring, self._stop,
+            transport.receive_live(uhd, opened, clock, self._ring, self._stop,
                                    self.cfg.warmup_frames, guard_samples=self.cfg.guard_samples)
         except Exception as exc:
             self._failed(exc)

@@ -15,7 +15,7 @@ from usrp_detector.iq_preprocess import IQPreprocessConfig, iq_to_zscore_spectro
 
 
 class Radio:
-    """Packets contain a hardware tick (or None), samples and optional error flags."""
+    """Packets contain a sample tick (or None), samples and optional error flags."""
 
     def __init__(self, packets, rate=8):
         self.types = SimpleNamespace(
@@ -26,6 +26,7 @@ class Radio:
         )
         self.libpyuhd = SimpleNamespace(types=SimpleNamespace(tune_request=float))
         self.usrp = Mock()
+        self.rate = rate
         dev = self.usrp.MultiUSRP.return_value
         dev.get_rx_rate.return_value = rate
         dev.get_master_clock_rate.return_value = rate * 2
@@ -62,7 +63,7 @@ class Radio:
         md.out_of_sequence = "sequence" in flags
         md.error_code = next((x for x in flags if x != "sequence"), "ok")
         md.has_time_spec = tick is not None
-        md.time_spec = SimpleNamespace(to_ticks=lambda rate: tick)
+        md.time_spec = SimpleNamespace(to_ticks=lambda hz: round(tick * hz / self.rate))
         buff[:len(data)] = data
         return len(data)
 
@@ -135,6 +136,7 @@ class StreamTests(unittest.TestCase):
     def test_live_discontinuities(self):
         cases = [
             ("timestamp_gaps", [], 103),
+            ("timestamp_gaps", [], 101),
             ("timestamp_gaps", [], 90),
             ("missing_timestamps", [(None, [9, 9])], 500),
             ("sequence_errors", [(102, [9, 9], "sequence")], 500),
@@ -181,8 +183,24 @@ class StreamTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             rx.N310Recorder(self.cfg).record(1, self.dat)
 
+    def test_live_uses_measured_clock_even_when_sample_ticks_round_to_continuous(self):
+        # A one-master-tick overlap at 4x decimation is invisible at the requested 2x.
+        radio = self.install([(100, [1, 2]), (101.75, [3, 4]), (103.75, [5, 6]), None])
+        dev = radio.usrp.MultiUSRP.return_value
+        dev.get_master_clock_rate.return_value = 32
+        seen = []
+        self.live(radio, lambda frame, idx: seen.append(frame))._run()
+        stats = self.read_session()["stats"]
+        self.assertEqual(stats["timestamp_gaps"], 1)
+        self.assertEqual(stats["discarded_partial_samples"], 2)
+        self.assertEqual((stats["first_tick"], stats["expected_tick"]), (100, 106))
+        np.testing.assert_array_equal(seen, [[3, 4, 5, 6]])
+        dev.get_master_clock_rate.assert_called_once_with()
+        dev.get_rx_rate.assert_called_once_with(0)
+
     def test_strict_recording_does_not_publish_discontinuous_data(self):
-        for index, bad in enumerate([(3, [3, 4]), (None, [3, 4]), (None, [], "overflow")]):
+        for index, bad in enumerate([(3, [3, 4]), (1, [3, 4]), (None, [3, 4]),
+                                     (2, [3, 4], "sequence"), (None, [], "overflow")]):
             with self.subTest(packet=bad):
                 radio = self.install([(0, [1, 2]), bad])
                 path = self.dat.with_name(f"{index}.dat")

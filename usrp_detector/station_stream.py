@@ -195,28 +195,43 @@ class IQRingBuffer:
                     self.on_segment(item[1])
 
 
+class RxClock:
+    """Measured N310 rates. Each sample spans an integer number of master ticks."""
+
+    def __init__(self, sample_rate, master_rate):
+        self.sample_rate = float(sample_rate)
+        self.master_rate = float(master_rate)
+        if not math.isfinite(self.sample_rate) or self.sample_rate <= 0:
+            raise RuntimeError(f"invalid hardware sample rate {self.sample_rate}")
+        ratio = self.master_rate / self.sample_rate
+        if not math.isfinite(ratio) or ratio < 1 or not math.isclose(ratio, round(ratio), rel_tol=1e-12):
+            raise RuntimeError(f"invalid master clock {self.master_rate} Hz for RX rate {self.sample_rate} Hz")
+        self.ticks_per_sample = round(ratio)
+
+
 class RxContinuity:
-    """Use hardware sample ticks, never host packet arrival times."""
+    """Check exact master ticks while keeping public timestamps in RX samples."""
 
     def __init__(self):
         self.hardware_overflows = self.timestamp_gaps = self.missing_timestamps = 0
         self.sequence_errors = self.rx_errors = self.recv_calls = 0
         self.first_tick = self.expected_tick = None
+        self._expected_master_tick = None
         self.discarded_packet_samples = self.guard_samples = 0
 
     def stats(self):
-        return vars(self).copy()
+        return {name: value for name, value in vars(self).items() if not name.startswith("_")}
 
     @staticmethod
     def has_discontinuity(stats):
         return any(stats[key] for key in ("hardware_overflows", "timestamp_gaps",
                                           "missing_timestamps", "sequence_errors", "rx_errors"))
 
-    def check(self, types, md, count, rate, reset, *, strict=False):
+    def check(self, types, md, count, clock: RxClock, reset=None, *, strict=False):
         self.recv_calls += 1
         code = md.error_code
         problem = None
-        tick = None
+        master_tick = None
         out_of_sequence = getattr(md, "out_of_sequence", False)
         if out_of_sequence:
             self.sequence_errors += 1
@@ -225,32 +240,39 @@ class RxContinuity:
             problem = "RX overflow"
         elif code != types.RXMetadataErrorCode.none or count <= 0:
             self.rx_errors += 1
-            problem = f"RX error {code}, samples={count}"
+            reason = md.strerror() if hasattr(md, "strerror") else code
+            problem = f"RX error {reason}, samples={count}"
         elif out_of_sequence:
             problem = "out-of-sequence packet"
         elif not getattr(md, "has_time_spec", False) or getattr(md, "time_spec", None) is None:
             self.missing_timestamps += 1
             problem = "missing RX timestamp"
         else:
-            tick = int(md.time_spec.to_ticks(rate))
-            if self.expected_tick is not None and tick != self.expected_tick:
+            master_tick = int(md.time_spec.to_ticks(clock.master_rate))
+            if self._expected_master_tick is not None and master_tick != self._expected_master_tick:
                 self.timestamp_gaps += 1
-                problem = f"expected tick {self.expected_tick}, got {tick}"
+                problem = f"expected master tick {self._expected_master_tick}, got {master_tick}"
         if problem:
-            reset()
-            self.expected_tick = None
-            if tick is None:
+            if reset is not None:
+                reset()
+            self.expected_tick = self._expected_master_tick = None
+            if master_tick is None:
                 self.discarded_packet_samples += max(0, count)
             if strict or code not in (types.RXMetadataErrorCode.none,
                                       types.RXMetadataErrorCode.overflow,
                                       getattr(types.RXMetadataErrorCode, "timeout", None)):
                 raise RuntimeError(problem)
-            if tick is None:
+            if master_tick is None:
                 return False
             # First valid packet after a gap starts an entirely new segment.
-        if self.first_tick is None:
-            self.first_tick = tick
-        self.expected_tick = tick + count
+        if self.expected_tick is None:
+            # A timestamp can lie on a half-sample boundary. Round only the
+            # anchor of a contiguous run, then advance by integer sample counts.
+            self.expected_tick = int(md.time_spec.to_ticks(clock.sample_rate))
+            if self.first_tick is None:
+                self.first_tick = self.expected_tick
+        self.expected_tick += count
+        self._expected_master_tick = master_tick + count * clock.ticks_per_sample
         return True
 
 
@@ -284,7 +306,7 @@ def receiving(uhd, stream):
         stream.issue_stream_cmd(uhd.types.StreamCMD(uhd.types.StreamMode.stop_cont))
 
 
-def rx_chunks(uhd, opened, rate, rx, reset, *, warmup=0, guard_samples=0,
+def rx_chunks(uhd, opened, clock, rx, reset, *, warmup=0, guard_samples=0,
               stop=None, strict=False):
     """Yield views valid until the next recv. The caller owns the receiving context."""
     _, stream, _, block, md = opened[:5]
@@ -294,7 +316,7 @@ def rx_chunks(uhd, opened, rate, rx, reset, *, warmup=0, guard_samples=0,
         if (count == 0 and stop is not None and stop.is_set()
                 and md.error_code == uhd.types.RXMetadataErrorCode.timeout):
             return
-        if not rx.check(uhd.types, md, count, rate, reset, strict=strict):
+        if not rx.check(uhd.types, md, count, clock, reset, strict=strict):
             if md.error_code == uhd.types.RXMetadataErrorCode.overflow:
                 guard_left = guard_samples
             continue
@@ -308,9 +330,9 @@ def rx_chunks(uhd, opened, rate, rx, reset, *, warmup=0, guard_samples=0,
             yield block[skip:count]
 
 
-def receive_live(uhd, opened, rate, ring, stop, warmup=0, *, guard_samples=0):
+def receive_live(uhd, opened, clock, ring, stop, warmup=0, *, guard_samples=0):
     with receiving(uhd, opened[1]):
-        for chunk in rx_chunks(uhd, opened, rate, ring.rx, ring.reset_partial,
+        for chunk in rx_chunks(uhd, opened, clock, ring.rx, ring.reset_partial,
                                warmup=warmup, guard_samples=guard_samples, stop=stop):
             ring.push(chunk)
 
@@ -348,8 +370,9 @@ class Session:
                 raise RuntimeError(f"invalid hardware readback {key}={value}")
             actual[key] = float(value)
         actual["antenna"] = str(dev.get_rx_antenna(ch))
+        clock = RxClock(rate, actual["master_clock_hz"])
         self.write("running")
-        return rate
+        return clock
 
     def write(self, status, **fields):
         self.path.parent.mkdir(parents=True, exist_ok=True)
